@@ -103,7 +103,9 @@ static void generate_work(GlobalState *GLOBAL_STATE, mining_notify *notification
         return;
     }
 
-    construct_bm_job(notification, merkle_root, GLOBAL_STATE->version_mask, difficulty, next_job);
+    // BM1397 needs SW-computed midstates (up to 4), newer ASICs (BM1366/BM1368/BM1370) do HW version rolling
+    uint8_t max_midstates = (GLOBAL_STATE->DEVICE_CONFIG.family.asic.id == BM1397) ? 4 : 0;
+    construct_bm_job(notification, merkle_root, GLOBAL_STATE->version_mask, difficulty, max_midstates, next_job);
 
     next_job->extranonce2 = strdup(extranonce_2_str);
     next_job->jobid = strdup(notification->job_id);
