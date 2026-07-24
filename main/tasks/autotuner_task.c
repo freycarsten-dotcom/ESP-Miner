@@ -40,7 +40,7 @@
 //              in NVS um ~100 reduziert): NICHT gegenregeln, reduzierte Werte
 //              als Baseline uebernehmen, warten bis kuehl -> BOOTSTRAP
 //
-//  Harte Sicherheits-Caps (V-Betrieb 1100..1300 mV, HW-Floor 1000, Never-Exceed 1350; f 400..800 MHz;
+//  Harte Sicherheits-Caps (V-Betrieb 1100..1300 mV, HW-Floor 1000, Never-Exceed 1350; f 400..875 MHz;
 //  P 30 W; VR 88 C) liegen unter den HW-Backstops (TPS546 1000..2000 mV /
 //  OT 105 C, OC 30 A, family 40 W). Bei Overheat/Fault/Pause/kein-Pool wird
 //  nicht geregelt. Dieser Task ist der einzige Schreiber von asicfrequency/
@@ -63,7 +63,7 @@ static const char * TAG = "autotuner";
 #define STEP_MHZ        6.25f    // = PLL-Rampenschritt
 #define BIG_STEP_MHZ    25.0f    // Notfall-Absenkung
 #define F_MIN           400.0f
-#define F_MAX           800.0f   // Betriebs-Cap; bit2 faehrt real 800 sauber
+#define F_MAX           875.0f   // Betriebs-Cap; bit1 (stark) faehrt real ~880 unter AxeLive
 // --- Spannungs-Achse (langsam, U16 mV!) ---
 #define V_HW_MIN        1000     // harter HW-Floor (TPS546 lehnt <1000 ab -> ESP_FAIL)
 #define V_MIN           1100     // Betriebs-Floor: +100 ueber HW-Floor, damit die
@@ -93,6 +93,7 @@ static const char * TAG = "autotuner";
 #define V_EVAL_EVERY    3        // langsame Achse nur alle 3 Ticks bewerten
 #define REPROBE_ITERS   90       // ~30 min: kalte Fehler-Decke testweise anheben
 #define FW_REDUCE       95       // NVS um >= diesen Betrag gefallen = Firmware-Safe-Mode
+#define WARMUP_TICKS    9        // ~3 min nach Boot/Re-Init: Fehlerrate ignorieren (Transient)
 
 typedef enum { PH_BOOTSTRAP, PH_TRACK, PH_COOLDOWN } atphase_t;
 
@@ -128,7 +129,7 @@ void AUTOTUNER_task(void * pvParameters)
     bool seeded = false;
     uint16_t last_v = 0;
     float last_f = 0;
-    int clean = 0, settle = 0, reprobe = 0, veval = 0;
+    int clean = 0, settle = 0, reprobe = 0, veval = 0, warmup = WARMUP_TICKS;
 
     TickType_t wake = xTaskGetTickCount();
     for (;;) {
@@ -187,7 +188,7 @@ void AUTOTUNER_task(void * pvParameters)
             if (nvs_config_get_u16(NVS_CONFIG_AUTOTUNE_CEIL_VMV) != v_nvs) cf = F_MAX; // stale
             ceil_f = cf;
             last_v = v_nvs; last_f = f_nvs;
-            clean = 0; settle = 0; reprobe = 0; veval = 0;
+            clean = 0; settle = 0; reprobe = 0; veval = 0; warmup = WARMUP_TICKS;
             phase = PH_TRACK;
             continue;                                 // schreibt selbst nichts
         }
@@ -228,6 +229,18 @@ void AUTOTUNER_task(void * pvParameters)
             continue;
         }
 
+        // --- Warmup: nach Boot/Re-Init ist die FEHLERRATE unzuverlaessig (ASIC + Metrik
+        //     schwingen ein, gemessen bis >80% Transient -> bit2 lernte dadurch die Decke
+        //     kaputt). Erste WARMUP_TICKS nur beobachten: nicht regeln, keine Decke lernen;
+        //     EMAs hart auf Momentanwerte, damit der Transient nicht nachhallt. Der
+        //     Notfall-Backstop (oben, Temp/Leistung) bleibt aktiv -- der ist beim Boot verlaesslich. ---
+        if (warmup > 0) {
+            warmup--;
+            ema_chip = chip_raw; ema_vr = pm->vr_temp; ema_power = pm->power;
+            ema_err = sys->error_percentage; ema_fan = pm->fan_perc;
+            continue;
+        }
+
         // --- SETTLE-Sperre nach V-Aenderung (kompensiert fehlende SW-Slew) ---
         if (settle > 0) { settle--; continue; }
 
@@ -260,7 +273,9 @@ void AUTOTUNER_task(void * pvParameters)
         } else if (fan_ok && ema_fan >= FAN_HI) {       // Luefter hoch -> Takt zurueck VOR Saettigung
             nf = f_nvs - STEP_MHZ; clean = 0; reprobe = 0; why = "Luefter"; changed = true;
         } else if (cool_room && f_nvs < ceil_f - 0.01f && ema_err < ERR_MAX * 0.5f) {
-            nf = f_nvs + STEP_MHZ; clean++; why = "Spielraum"; changed = true;   // Kuehl-Reserve
+            // grobe Schritte weit unter der Decke (schnell hoch), Feinschritt nahe der Decke
+            float up = (ceil_f - f_nvs > 50.0f) ? BIG_STEP_MHZ : STEP_MHZ;
+            nf = f_nvs + up; clean++; why = "Spielraum"; changed = true;   // Kuehl-Reserve
         } else if (ema_err < ERR_MAX) {                 // stabil unter der harten Fehlerwand
             clean++;                                    // zaehlt Richtung V-hoch AUCH nahe der Wand,
                                                         // sonst bleibt die V-Achse an der Fehlerkante
@@ -299,7 +314,8 @@ void AUTOTUNER_task(void * pvParameters)
             uint16_t nv = write_volt(v_nvs + V_STEP);   // V ZUERST beim Anheben
             if (nv) {
                 last_v = nv;
-                ceil_f = fminf(F_MAX, ceil_f + STEP_MHZ);   // Decke Richtung F_MAX oeffnen
+                ceil_f = F_MAX;   // Decke VOLL oeffnen: bei mehr Spannung klettert der Takt
+                                  // frei zur neuen (hoeheren) Fehlerwand, statt +6.25 zu kriechen
                 nvs_config_set_float(NVS_CONFIG_AUTOTUNE_CEIL_FREQ, ceil_f);
                 nvs_config_set_u16(NVS_CONFIG_AUTOTUNE_CEIL_VMV, nv);
                 ESP_LOGI(TAG, "V %u->%u mV [Knie hoch] chip=%.1f/%.0f fan=%.0f%% P=%.1fW ceil->%.1f",
