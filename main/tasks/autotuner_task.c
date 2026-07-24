@@ -40,7 +40,7 @@
 //              in NVS um ~100 reduziert): NICHT gegenregeln, reduzierte Werte
 //              als Baseline uebernehmen, warten bis kuehl -> BOOTSTRAP
 //
-//  Harte Sicherheits-Caps (V-Betrieb 1100..1300 mV, HW-Floor 1000, Never-Exceed 1350; f 400..875 MHz;
+//  Harte Sicherheits-Caps (V-Betrieb 1100..1300 mV, HW-Floor 1000, Never-Exceed 1350; f 400..925 MHz;
 //  P 30 W; VR 88 C) liegen unter den HW-Backstops (TPS546 1000..2000 mV /
 //  OT 105 C, OC 30 A, family 40 W). Bei Overheat/Fault/Pause/kein-Pool wird
 //  nicht geregelt. Dieser Task ist der einzige Schreiber von asicfrequency/
@@ -63,7 +63,7 @@ static const char * TAG = "autotuner";
 #define STEP_MHZ        6.25f    // = PLL-Rampenschritt
 #define BIG_STEP_MHZ    25.0f    // Notfall-Absenkung
 #define F_MIN           400.0f
-#define F_MAX           875.0f   // Betriebs-Cap; bit1 (stark) faehrt real ~880 unter AxeLive
+#define F_MAX           925.0f   // Betriebs-Cap; darunter greifen Power-Cap (30W) + Fan (80%)
 // --- Spannungs-Achse (langsam, U16 mV!) ---
 #define V_HW_MIN        1000     // harter HW-Floor (TPS546 lehnt <1000 ab -> ESP_FAIL)
 #define V_MIN           1100     // Betriebs-Floor: +100 ueber HW-Floor, damit die
@@ -205,9 +205,12 @@ void AUTOTUNER_task(void * pvParameters)
         //     target, daher ist die Luefterdrehzahl das Reserve-Signal (nicht die
         //     gepinnte Chip-Temp). Bei manuellem Luefter ist die Chip-Temp wieder frei. ---
         bool fan_ok    = fan_auto && ema_fan > 0.0f;   // Auto-Fan mit gueltiger Drehzahl
-        bool cool_room  = fan_ok ? (ema_fan < FAN_UP   && ema_chip <= target + 0.5f)
+        // Kopplung an die Luefterdrehzahl (kein Chip-Guard noetig: die else-if-Kette
+        // erreicht cool_room erst NACH thermisch-runter (chip>target+1) -> chip ist
+        // hier schon <=target+1; unter Auto-Fan haelt der PID den Chip ohnehin am Ziel).
+        bool cool_room  = fan_ok ? (ema_fan < FAN_UP)
                                  : (ema_chip < target - 1.0f);            // Reserve fuer Takt hoch
-        bool cool_ample = fan_ok ? (ema_fan < FAN_VUP  && ema_chip <= target + 0.5f)
+        bool cool_ample = fan_ok ? (ema_fan < FAN_VUP)
                                  : (ema_chip < target - CHIP_UP_MARGIN);  // Reserve fuer Spannung hoch
         bool cool_sat   = fan_ok ? (ema_fan >= FAN_DOWN)
                                  : (ema_chip > target - 0.5f);            // Kuehlung gesaettigt
