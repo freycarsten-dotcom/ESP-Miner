@@ -39,6 +39,7 @@
 #include "system_api_json.h"
 #include "log_buffer.h"
 #include "cjson_utils.h"
+#include "asic.h"
 #include "utils.h"
 
 static const char * TAG = "http_server";
@@ -733,6 +734,37 @@ static esp_err_t POST_identify(httpd_req_t * req)
     return res;
 }
 
+// Experiment-API: Laufzeit-Register-Poke mit Totmann-Timer (A/B-Test der aus
+// S21/S21Pro-Dumps stammenden "magic" Register). Kein NVS -> Reboot stellt die
+// Stock-Init wieder her. Totmann: kein /keepalive in EXPERIMENT_DEADMAN_S ->
+// esp_restart(). Timer-Task startet lazy -> Boot-Pfad bleibt Stock-identisch.
+#define EXPERIMENT_DEADMAN_S 180
+static volatile int64_t experiment_last_ping_us = 0;
+static volatile bool experiment_active = false;
+static int experiment_prebuffer_len = 256;   // cJSON_malloc(0) -> NULL -> keine Antwort; wie die anderen Endpunkte
+
+static void experiment_deadman_task(void * arg)
+{
+    ESP_LOGW(TAG, "Experiment-Totmann aktiv (%d s Timeout).", EXPERIMENT_DEADMAN_S);
+    while (true) {
+        vTaskDelay(pdMS_TO_TICKS(5000));
+        int64_t age_s = (esp_timer_get_time() - experiment_last_ping_us) / 1000000;
+        if (age_s > EXPERIMENT_DEADMAN_S) {
+            ESP_LOGE(TAG, "Experiment-Totmann: %lld s ohne Ping -> Reboot", (long long) age_s);
+            esp_restart();
+        }
+    }
+}
+
+static void experiment_ping(void)
+{
+    experiment_last_ping_us = esp_timer_get_time();
+    if (!experiment_active) {
+        experiment_active = true;
+        xTaskCreate(experiment_deadman_task, "exp_deadman", 3072, NULL, 4, NULL);
+    }
+}
+
 static esp_err_t POST_restart(httpd_req_t * req)
 {
     if (is_network_allowed(req) != ESP_OK) {
@@ -769,6 +801,84 @@ static esp_err_t POST_restart(httpd_req_t * req)
     esp_restart();
 
     // This return statement will never be reached, but it's good practice to include it
+    return res;
+}
+
+static esp_err_t POST_experiment_reg(httpd_req_t * req)
+{
+    if (is_network_allowed(req) != ESP_OK) {
+        return httpd_resp_send_err(req, HTTPD_401_UNAUTHORIZED, "Unauthorized");
+    }
+    if (set_cors_headers(req) != ESP_OK) {
+        httpd_resp_send_500(req);
+        return ESP_OK;
+    }
+
+    int total_len = req->content_len;
+    char * buf = ((rest_server_context_t *) (req->user_ctx))->scratch;
+    if (total_len <= 0 || total_len >= SCRATCH_BUFSIZE) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "invalid content length");
+        return ESP_OK;
+    }
+    int cur_len = 0, received = 0;
+    while (cur_len < total_len) {
+        received = httpd_req_recv(req, buf + cur_len, total_len - cur_len);
+        if (received <= 0) {
+            httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "recv failed");
+            return ESP_OK;
+        }
+        cur_len += received;
+    }
+    buf[total_len] = '\0';
+
+    cJSON * root = cJSON_Parse(buf);
+    if (root == NULL) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid JSON");
+        return ESP_OK;
+    }
+    cJSON * jreg = cJSON_GetObjectItem(root, "reg");
+    cJSON * jdata = cJSON_GetObjectItem(root, "data");
+    if (!cJSON_IsNumber(jreg) || !cJSON_IsArray(jdata) || cJSON_GetArraySize(jdata) != 4) {
+        cJSON_Delete(root);
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "need {reg:<int>, data:[b0,b1,b2,b3]}");
+        return ESP_OK;
+    }
+    uint8_t reg = (uint8_t) jreg->valueint;
+    uint8_t d[4];
+    for (int i = 0; i < 4; i++) {
+        d[i] = (uint8_t) cJSON_GetArrayItem(jdata, i)->valueint;
+    }
+    cJSON_Delete(root);
+
+    esp_err_t err = ASIC_send_raw_register(GLOBAL_STATE, reg, d[0], d[1], d[2], d[3]);
+    experiment_ping();
+    ESP_LOGW(TAG, "EXPERIMENT reg 0x%02X <= %02X %02X %02X %02X (err=%d)", reg, d[0], d[1], d[2], d[3], err);
+
+    httpd_resp_set_type(req, "application/json");
+    cJSON * resp = cJSON_CreateObject();
+    cJSON_AddBoolToObject(resp, "ok", err == ESP_OK);
+    cJSON_AddNumberToObject(resp, "reg", reg);
+    cJSON_AddNumberToObject(resp, "deadmanSeconds", EXPERIMENT_DEADMAN_S);
+    esp_err_t res = HTTP_send_json(req, resp, &experiment_prebuffer_len);
+    cJSON_Delete(resp);
+    return res;
+}
+
+static esp_err_t POST_experiment_keepalive(httpd_req_t * req)
+{
+    if (is_network_allowed(req) != ESP_OK) {
+        return httpd_resp_send_err(req, HTTPD_401_UNAUTHORIZED, "Unauthorized");
+    }
+    if (set_cors_headers(req) != ESP_OK) {
+        httpd_resp_send_500(req);
+        return ESP_OK;
+    }
+    experiment_ping();
+    httpd_resp_set_type(req, "application/json");
+    cJSON * resp = cJSON_CreateObject();
+    cJSON_AddBoolToObject(resp, "ok", true);
+    esp_err_t res = HTTP_send_json(req, resp, &experiment_prebuffer_len);
+    cJSON_Delete(resp);
     return res;
 }
 
@@ -1327,11 +1437,25 @@ esp_err_t start_rest_server(void * pvParameters)
     httpd_register_uri_handler(server, &system_identify_uri);
 
     httpd_uri_t system_restart_uri = {
-        .uri = "/api/system/restart", .method = HTTP_POST, 
-        .handler = POST_restart, 
+        .uri = "/api/system/restart", .method = HTTP_POST,
+        .handler = POST_restart,
         .user_ctx = rest_context
     };
     httpd_register_uri_handler(server, &system_restart_uri);
+
+    httpd_uri_t experiment_reg_uri = {
+        .uri = "/api/experiment/reg", .method = HTTP_POST,
+        .handler = POST_experiment_reg,
+        .user_ctx = rest_context
+    };
+    httpd_register_uri_handler(server, &experiment_reg_uri);
+
+    httpd_uri_t experiment_keepalive_uri = {
+        .uri = "/api/experiment/keepalive", .method = HTTP_POST,
+        .handler = POST_experiment_keepalive,
+        .user_ctx = rest_context
+    };
+    httpd_register_uri_handler(server, &experiment_keepalive_uri);
 
     httpd_uri_t system_mining_pause_uri = {
         .uri = "/api/system/pause",
