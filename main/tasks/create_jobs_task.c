@@ -19,6 +19,10 @@
 
 static const char *TAG = "create_jobs_task";
 
+// Coinbase-Graffiti: ASCII-Tag am Anfang der extranonce2 (<= extranonce2_len-2,
+// bei ckpool 8 Byte -> 6 Tag + 2 Zaehler). Landet in der Coinbase-Transaktion.
+#define EXTRANONCE2_TAG "BYTMST"
+
 #define MAX_EXTRANONCE2_LEN 32
 #define MAX_EXTRANONCE2_STR (MAX_EXTRANONCE2_LEN * 2 + 1)
 
@@ -195,7 +199,9 @@ static void generate_work(GlobalState *GLOBAL_STATE, mining_notify *notification
         return;
     }
     char extranonce_2_str[MAX_EXTRANONCE2_STR];
-    extranonce_2_generate(extranonce_2, GLOBAL_STATE->extranonce_2_len, extranonce_2_str);
+    // Coinbase-Graffiti: ASCII-Tag am Anfang der extranonce2 (Satoshi-Tradition).
+    extranonce_2_generate_tagged(extranonce_2, GLOBAL_STATE->extranonce_2_len,
+                                 EXTRANONCE2_TAG, extranonce_2_str);
 
     uint8_t coinbase_tx_hash[32];
     calculate_coinbase_tx_hash(notification->coinbase_1, notification->coinbase_2, GLOBAL_STATE->extranonce_str, extranonce_2_str, coinbase_tx_hash);

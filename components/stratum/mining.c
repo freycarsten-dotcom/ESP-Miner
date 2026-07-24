@@ -121,14 +121,43 @@ void extranonce_2_generate(uint64_t extranonce_2, uint32_t length, char dest[sta
     // Allocate buffer to hold the extranonce_2 value in bytes
     uint8_t extranonce_2_bytes[length];
     memset(extranonce_2_bytes, 0, length);
-    
+
     // Copy the extranonce_2 value into the buffer, handling endianness
     // Copy up to the size of uint64_t or the requested length, whichever is smaller
     size_t copy_len = (length < sizeof(uint64_t)) ? length : sizeof(uint64_t);
     memcpy(extranonce_2_bytes, &extranonce_2, copy_len);
-    
+
     // Convert the bytes to hex string
     bin2hex(extranonce_2_bytes, length, dest, length * 2 + 1);
+}
+
+// Coinbase-Graffiti: die ersten Bytes der extranonce2 tragen einen ASCII-Tag
+// (Satoshi-Tradition), der Rest zaehlt hoch. Der Tag landet woertlich in der
+// Coinbase-Transaktion jedes eingereichten Shares. Adaptiv: es bleiben immer
+// mindestens 2 Zaehler-Bytes (bei ckpool ist length=8 -> 6 Tag + 2 Zaehler,
+// ~9 h bis Ueberlauf, unkritisch). Konsistenz Coinbase<->Submit bleibt gewahrt,
+// weil derselbe extranonce2-String Merkle-Root UND Submission speist.
+void extranonce_2_generate_tagged(uint64_t counter, uint32_t length,
+                                  const char *tag, char dest[static length * 2 + 1])
+{
+    uint8_t buf[length];
+    memset(buf, 0, length);
+
+    size_t taglen = strlen(tag);
+    if (length < 2) {
+        taglen = 0;                          // zu kurz fuer Tag -> reiner Zaehler
+    } else if (taglen > (size_t)(length - 2)) {
+        taglen = length - 2;                 // immer >= 2 Zaehler-Bytes lassen
+    }
+    for (size_t i = 0; i < taglen; i++) {
+        buf[i] = (uint8_t) tag[i];
+    }
+    // Zaehler little-endian in die verbleibenden Bytes
+    uint32_t ctr_bytes = length - taglen;
+    for (uint32_t i = 0; i < ctr_bytes && i < sizeof(uint64_t); i++) {
+        buf[taglen + i] = (uint8_t) ((counter >> (8 * i)) & 0xFF);
+    }
+    bin2hex(buf, length, dest, length * 2 + 1);
 }
 
 double hash_to_pdiff(const uint8_t hash[32])

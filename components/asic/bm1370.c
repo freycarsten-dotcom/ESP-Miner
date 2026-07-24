@@ -139,6 +139,17 @@ void BM1370_set_version_mask(uint32_t version_mask)
     _send_BM1370(TYPE_CMD | GROUP_ALL | CMD_WRITE, version_cmd, 6, BM1370_SERIALTX_DEBUG);
 }
 
+// Experiment-Hook: schreibt ein beliebiges 4-Byte-Register an alle Chips
+// (Chip-Adresse 0x00). Wird NUR zur Laufzeit ueber die Experiment-API
+// aufgerufen, nie waehrend der Init — dient dem A/B-Test der aus S21/S21Pro
+// stammenden "magic" Register (0xB9, 0x3C, 0x18 ...). Werte werden nirgends
+// persistiert; ein Reboot stellt die Stock-Init wieder her.
+void BM1370_send_raw_register(uint8_t reg, uint8_t d0, uint8_t d1, uint8_t d2, uint8_t d3)
+{
+    uint8_t cmd[] = {0x00, reg, d0, d1, d2, d3};
+    _send_BM1370(TYPE_CMD | GROUP_ALL | CMD_WRITE, cmd, 6, BM1370_SERIALTX_DEBUG);
+}
+
 void BM1370_set_hash_counting_number(uint32_t hcn) {
     uint8_t set_10_hash_counting[6] = {0x00, 0x10, 0x00, 0x00, 0x00, 0x00};
     set_10_hash_counting[2] = (hcn >> 24) & 0xFF;

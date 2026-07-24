@@ -46,6 +46,7 @@ double hash_to_pdiff(const uint8_t hash[32]);
 double test_nonce_value(const bm_job *job, const uint32_t nonce, const uint32_t rolled_version);
 
 void extranonce_2_generate(uint64_t extranonce_2, uint32_t length, char dest[static length * 2 + 1]);
+void extranonce_2_generate_tagged(uint64_t counter, uint32_t length, const char *tag, char dest[static length * 2 + 1]);
 
 uint32_t increment_bitmask(const uint32_t value, const uint32_t mask);
 

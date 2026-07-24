@@ -104,6 +104,18 @@ void ASIC_set_version_mask(GlobalState * GLOBAL_STATE, uint32_t mask)
     }
 }
 
+esp_err_t ASIC_send_raw_register(GlobalState * GLOBAL_STATE, uint8_t reg,
+                                 uint8_t d0, uint8_t d1, uint8_t d2, uint8_t d3)
+{
+    // Nur BM1370 unterstuetzt (aktuell die einzige Gamma-Hardware im Einsatz).
+    if (GLOBAL_STATE->DEVICE_CONFIG.family.asic.id != BM1370) {
+        ESP_LOGE(TAG, "raw register write only implemented for BM1370");
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+    BM1370_send_raw_register(reg, d0, d1, d2, d3);
+    return ESP_OK;
+}
+
 void ASIC_set_frequency(GlobalState * GLOBAL_STATE)
 {
     switch (GLOBAL_STATE->DEVICE_CONFIG.family.asic.id) {
