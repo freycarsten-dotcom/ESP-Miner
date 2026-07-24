@@ -118,6 +118,21 @@ esp_err_t VCORE_init(GlobalState * GLOBAL_STATE)
 
 esp_err_t VCORE_set_voltage(GlobalState * GLOBAL_STATE, float core_voltage)
 {
+    // Zentraler Sicherheits-Clamp: KEIN Schreibpfad (REST-UI, Overheat-Restore,
+    // Autotuner, kuenftiger Code) darf den ASIC ausserhalb des feld-erprobten
+    // Fensters betreiben. 0 V bleibt erlaubt (= Regler aus). Werte darunter
+    // wuerde der TPS546 sowieso mit ESP_FAIL ablehnen (ASIC startet dann nicht),
+    // Werte darueber koennen den Chip beschaedigen. Fenster fuer BM1370/Gamma.
+    if (core_voltage != 0.0f) {
+        const float V_SAFE_MIN = 1.00f;   // = TPS546 VOUT_MIN
+        const float V_SAFE_MAX = 1.30f;   // feld-erprobt (bit1 laeuft 1.299 V)
+        if (core_voltage < V_SAFE_MIN || core_voltage > V_SAFE_MAX) {
+            float clamped = core_voltage < V_SAFE_MIN ? V_SAFE_MIN : V_SAFE_MAX;
+            ESP_LOGW(TAG, "core_voltage %.3fV ausserhalb [%.2f,%.2f] -> Clamp auf %.3fV",
+                     core_voltage, V_SAFE_MIN, V_SAFE_MAX, clamped);
+            core_voltage = clamped;
+        }
+    }
     ESP_LOGI(TAG, "Set ASIC voltage = %.3fV", core_voltage);
 
     // Enable/disable the ASIC power enable GPIO before touching the regulator
