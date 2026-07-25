@@ -134,6 +134,21 @@ static int vreq_of_f(float f)
     return (int) lroundf(v / 10.0f) * 10;
 }
 
+// Hebt den Exemplar-Trim -- aber nur, wenn das die anliegende Spannung wirklich
+// erhoeht. Bei hohen Frequenzen ist die Load-Line schon auf V_MAX geklemmt; dort
+// waere ein Trim-Schritt wirkungslos und der Regler wuerde ihn sinnlos wiederholen,
+// statt die Frequenz zu senken. Gibt false zurueck => Aufrufer muss anders reagieren.
+static bool trim_up(int op)
+{
+    if (g_v_trim + V_TRIM_STEP > V_TRIM_MAX) return false;
+    float f = clampf(f_of_op(op));
+    int v_old = vreq_of_f(f);
+    g_v_trim += V_TRIM_STEP;
+    if (vreq_of_f(f) > v_old) return true;
+    g_v_trim -= V_TRIM_STEP;                             // geklemmt -> zuruecknehmen
+    return false;
+}
+
 // Harter V-Guard: blockt jede TPS546-Provokation; clamp [V_HW_MIN, V_MAX].
 static int write_volt(int mv)
 {
@@ -271,17 +286,17 @@ void AUTOTUNER_task(void * pvParameters)
         }
         if (!tele_sane) {
             if (++insane >= TELE_PROOF) {
-                if (g_v_trim + V_TRIM_STEP <= V_TRIM_MAX) {
-                    g_v_trim += V_TRIM_STEP;
+                if (trim_up(op)) {
                     ESP_LOGW(TAG, "Telemetrie unplausibel (hr=%.0f soll=%.0f) -- Load-Line +%d mV (Trim=%d) f=%.1f",
                              hr_meas, hr_exp, V_TRIM_STEP, g_v_trim, f_nvs);
                     op = apply_op(op, &last_v, &last_f);   // V neu schreiben, f unveraendert
                     warmup = WARMUP; up_streak = 0; dwell = DWELL_NEAR;
                     insane = -TELE_SETTLE;                 // Totzeit: 60-s-Mittel leerlaufen lassen
                 } else {
-                    ESP_LOGE(TAG, "Telemetrie unplausibel bei V_MAX (hr=%.0f soll=%.0f) -- HALTE, kein Aufstieg",
-                             hr_meas, hr_exp);
-                    insane = 0;
+                    ESP_LOGE(TAG, "Telemetrie unplausibel, Trim erschoepft/geklemmt (hr=%.0f soll=%.0f Trim=%d)"
+                             " -- op senken", hr_meas, hr_exp, g_v_trim);
+                    op = apply_op(op - 1, &last_v, &last_f);   // tiefer => Load-Line loest sich von V_MAX
+                    warmup = WARMUP; up_streak = 0; dwell = DWELL_NEAR; insane = 0;
                 }
             }
         } else if (insane) {
@@ -304,25 +319,25 @@ void AUTOTUNER_task(void * pvParameters)
             || (ema_vr > VR_SOFT - 3.0f);
 
         if (stress) {
-            // Am Boden (op=0) ist "runter" kein Hebel mehr -- op-1 clamped auf 0 und der
-            // Regler klebt fuer immer. Kommt der Stress dort ALLEIN von der Fehlerrate
-            // (Thermik/VR unauffaellig), ist die Spannung dieses Exemplars zu niedrig:
-            // Load-Line anheben statt sinnlos runterzuregeln. bit2 braucht ~150 mV mehr
-            // als bit1/bit3, um bei 400 MHz sauber zu rechnen.
+            // Fehler und Hitze haben VERSCHIEDENE Ursachen und brauchen verschiedene
+            // Antworten: Rechenfehler bei gegebener Frequenz = zu wenig Spannung;
+            // Hitze/VR = zu hohe Frequenz. Deshalb bei rein fehlerbedingtem Stress
+            // (Thermik unauffaellig, Leistungsreserve da) ZUERST die Load-Line dieses
+            // Exemplars anheben -- und erst wenn der Trim erschoepft ist, op senken.
+            // Sonst pendelt ein spannungshungriger Chip endlos: hoch, Fehler, runter
+            // (bit2 bei 1180 mV: op 1->0 wegen err=2.04 %).
             bool thermal = (fan_reserve ? ema_fan >= FAN_HI : ema_chip > target + 1.0f)
                         || (ema_vr > VR_SOFT - 3.0f);
-            if (op == 0 && !thermal && tele_sane && ema_err > ERR_MAX) {
-                if (g_v_trim + V_TRIM_STEP <= V_TRIM_MAX) {
-                    g_v_trim += V_TRIM_STEP;
-                    ESP_LOGW(TAG, "Fehler am Boden (err=%.2f%%) -- Load-Line +%d mV (Trim=%d) f=%.1f",
-                             ema_err, V_TRIM_STEP, g_v_trim, f_nvs);
-                    op = apply_op(op, &last_v, &last_f);   // nur V hoch, f bleibt am Boden
-                    warmup = WARMUP; up_streak = 0; dwell = DWELL_NEAR;
-                } else {
-                    ESP_LOGE(TAG, "Fehler am Boden bei V_MAX (err=%.2f%%) -- Exemplar defekt?", ema_err);
-                }
+            if (!thermal && tele_sane && ema_err > ERR_MAX && ema_power < P_CAP - M_PW
+                && trim_up(op)) {
+                ESP_LOGW(TAG, "Fehler ohne Thermik (err=%.2f%%) -- Load-Line +%d mV (Trim=%d) f=%.1f",
+                         ema_err, V_TRIM_STEP, g_v_trim, f_nvs);
+                op = apply_op(op, &last_v, &last_f);       // nur V hoch, f unveraendert
+                // Spannung wirkt sofort; es muss nur die Fehler-EMA nachziehen.
+                warmup = TELE_SETTLE; up_streak = 0; dwell = DWELL_FAR;
                 continue;
             }
+            // Trim erschoepft/wirkungslos oder Thermik im Spiel -> normaler Abstieg.
             ESP_LOGI(TAG, "op %d->%d [Stress] f=%.1f V=%d chip=%.1f/%.0f fan=%.0f%% vr=%.0f err=%.2f%% P=%.1fW",
                      op, (op>0?op-1:0), f_nvs, v_nvs, ema_chip, target, ema_fan, ema_vr, ema_err, ema_power);
             op = apply_op(op - 1, &last_v, &last_f); up_streak=0; dwell=DWELL_NEAR;
@@ -333,12 +348,21 @@ void AUTOTUNER_task(void * pvParameters)
                 // Grobschritt bei GROSSEM Abstand zu allen Grenzen. Im Auto-Fan haelt
                 // der PID den Chip am Ziel -> Chip-Temp taugt hier nicht; die
                 // Kuehl-Reserve (Luefter deutlich unter FAN_HEADROOM) ist das Signal.
-                bool big = ema_vr < VR_SOFT - M_VR && ema_power < P_CAP - M_PW && ema_err < ERR_MAX * 0.25f
+                // Stufenleiter nach Abstand zu den Grenzen. In 6.25er-Schritten waere
+                // der Weg 400 -> ~900 MHz > 2 h ("Dümpeln"): weit weg gross, naeher
+                // feiner, an der Wand einzeln. Die Fehlerschwelle darf NICHT knapp
+                // sein -- ein Chip mit harmlosen ~0.5 % Grundrauschen faellt sonst
+                // dauerhaft auf Einzelschritte zurueck (bit1).
+                bool err_ok = ema_err < ERR_MAX * 0.5f;                     // < 1 %
+                bool far  = err_ok && ema_vr < VR_SOFT - M_VR && ema_power < P_CAP - M_PW
                     && (fan_reserve ? ema_fan < FAN_HEADROOM - M_FAN : ema_chip < target - M_CHIP);
-                int step = big ? 4 : 1;
-                ESP_LOGI(TAG, "op %d->%d [Reserve%s] f=%.1f->%.1f V=%d fan=%.0f%% chip=%.1f/%.0f P=%.1fW",
-                         op, op+step, big?" grob":"", f_nvs, f_of_op(op+step), v_nvs, ema_fan, ema_chip, target, ema_power);
-                op = apply_op(op + step, &last_v, &last_f); up_streak=0; dwell = big ? DWELL_FAR : DWELL_NEAR;
+                bool vfar = far && ema_power < P_CAP - 1.5f * M_PW
+                    && (fan_reserve ? ema_fan < FAN_HEADROOM - 25.0f : ema_chip < target - 1.5f * M_CHIP);
+                int step = vfar ? 8 : (far ? 4 : 1);
+                ESP_LOGI(TAG, "op %d->%d [Reserve%s] f=%.1f->%.1f V=%d fan=%.0f%% chip=%.1f/%.0f err=%.2f%% P=%.1fW",
+                         op, op+step, vfar?" turbo":(far?" grob":""), f_nvs, f_of_op(op+step), v_nvs,
+                         ema_fan, ema_chip, target, ema_err, ema_power);
+                op = apply_op(op + step, &last_v, &last_f); up_streak=0; dwell = (step > 1) ? DWELL_FAR : DWELL_NEAR;
             }
             continue;
         }
