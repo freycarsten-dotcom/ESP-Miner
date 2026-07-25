@@ -1,51 +1,43 @@
 // ============================================================================
-//  autotuner_task.c  --  autonome SPANNUNG+FREQUENZ-Regelung (BM1370 / Gamma)
+//  autotuner_task.c  --  Load-Line Single-Knob Governor (BM1370 / Gamma)
 // ----------------------------------------------------------------------------
-//  Kaskaden-Governor, der AxeLive ersetzt: eine FreeRTOS-Task regelt beide
-//  Achsen und haelt den Chip am nachhaltig stabilen Betriebspunkt, ohne
-//  externen Regler (Umbrel/AxeLive).
+//  Redesign nach der Fehlermodus-Analyse (FMEA) der alten Kaskade. Kernidee:
 //
-//  KUEHL-RESERVE-SIGNAL: Der Luefter-PID haelt den Chip aktiv auf temptarget,
-//  daher ist die Chip-Temp im Auto-Fan-Modus KEIN freies Headroom-Signal (sie
-//  klebt am Ziel, bis der Luefter bei 100% anschlaegt). Reserve wird deshalb an
-//  der LUEFTERDREHZAHL gemessen (niedrig = Reserve -> hoch; gesaettigt -> runter);
-//  die Chip-Temp bleibt Sicherheits-Backstop und uebernimmt bei manuellem Luefter.
+//    EIN Regel-Knopf `op` (Index 0..N_OP). Frequenz und Spannung bewegen sich
+//    GEMEINSAM entlang einer fest einkalibrierten Load-Line:  V = Vreq(f).
+//    -> Zwei-Achsen-Kopplung, V-Spruenge und die ganze "gelernte Fehler-Decke"
+//       existieren nicht mehr; die zugehoerigen Bug-Klassen sind strukturell
+//       unmoeglich, nicht bloss weggegated.
 //
-//  ZWEI ACHSEN, pro Tick wird nur EINE bewegt (Instabilitaet bleibt zuordenbar):
-//   - schnelle Achse = Frequenz (jeder Tick): reagiert auf Fehlerrate (senkt und
-//     LERNT die Fehler-Decke) und auf Chip-Temp (senkt/hebt, ohne die Decke
-//     anzufassen). Der POWER_MANAGEMENT_task wendet die NVS-Frequenz binnen
-//     ~100 ms mit 6.25-MHz-HW-Rampe an.
-//   - langsame Achse = Spannung (nur alle paar Ticks): hebt V an, wenn die
-//     Frequenz an der Fehler-Decke klebt WAEHREND Thermik+Leistung noch Reserve
-//     haben (oeffnet die Decke -> Takt klettert Richtung Guter-Chip-Niveau);
-//     senkt V, wenn die Frequenz deutlich unter der Decke liegt aber thermisch/
-//     leistungsseitig gedeckelt ist (spart Hitze ohne Taktverlust).
-//     WICHTIG: asicvoltage ist ein U16 in mV und wird OHNE Software-Rampe
-//     angewandt (nur 3 ms HW-Slew des TPS546) -> nur kleine 10-mV-Schritte,
-//     danach eine SETTLE-Sperre zum Beobachten.
+//  KEIN gelernter persistenter Zustand. Persistent ist nur, was ein Mensch
+//  bewusst konfiguriert (Stock asicfrequency/asicvoltage = angewandte Stell-
+//  groessen; temptarget; Fan). Reboot/Re-Init -> Start vom SICHEREN BODEN
+//  (op=0 = F_MIN bei Vreq(F_MIN)), in Minuten hochgetastet. Nichts kann
+//  korrumpieren und einen Flash/Reboot ueberleben.
 //
-//  DECKEN-SEMANTIK: ceil_f = hoechste FEHLER-stabile Frequenz bei Spannung
-//  ceil_vmv. Aendert sich die Spannung (auch extern per Web-UI), ist die Decke
-//  stale und wird beim Boot verworfen (neu lernen). Die Decke wird NUR vom
-//  Fehler-Pfad gesenkt -- thermische/Notfall-Ereignisse senken die Frequenz,
-//  lassen die Decke aber intakt, sonst wuerde ein einmaliger Hitze-Spike den
-//  Takt dauerhaft deckeln.
+//  Regelung (nur im Zustand TRACK, 15-s-Tick):
+//   - Notfall-Backstop (Momentanwerte, immer): chip>target+8 | vr>88 | P>30W
+//     -> op stark runter (V UND f).
+//   - Warmup nach Boot/Resume: Fehlerrate ignorieren (nur beobachten).
+//   - Dwell = f(Wandnaehe): ~75 s an der Wand >> Regelstrecken-Totzeit -> kein
+//     Ueberschwingen; grob/schnell nur mit grossem Abstand zu ALLEN Grenzen.
+//   - EINE op-Entscheidung/Tick: Stress -> op-1 (prompt); bewiesene Reserve
+//     (Luefter < 70 %, mit Vorhalt, ueber UP_PROOF Ticks) -> op+ (1 oder grob 4);
+//     sonst HALTEN. Reserve-Band 70..85 % Luefter (nie am Anschlag).
+//   - Fremdschreiber-/Werksreset-Erkennung (own-write-Echo) -> COOLDOWN, wieder-
+//     holt -> PASSIVE-Latch (still, laut geloggt). Genau EIN Regler betreiben.
+//   - Telemetrie-Plausibilitaet (hr vs. Soll-Hashrate): unplausibel => Register und
+//     damit die Fehlerrate sind Muell; Load-Line exemplarspezifisch anheben (RAM-only,
+//     jeden Boot neu ertastet) statt die Fehlerrate zu glauben. Solange unplausibel:
+//     Fehler-Term stillgelegt UND kein Aufstieg (nie blind uebertakten).
+//   - Fehler-Stress AM BODEN (op=0, Thermik unauffaellig) => ebenfalls V anheben:
+//     "runter" ist dort kein Hebel mehr, nur Spannung. Beides zusammen ertastet die
+//     Mindest-Betriebsspannung des Exemplars von unten und bleibt bei V_MAX stehen.
 //
-//  3 PHASEN (RAM-only -> jeder Reboot faellt sicher in BOOTSTRAP von den
-//  letzten guten NVS-Werten, nie auf Maximum):
-//   BOOTSTRAP  NVS lesen, clampen, Decke ggf. verwerfen, EMAs seeden -> TRACK
-//   TRACK      der einzige Zustand, der V/f schreibt (Kaskade)
-//   COOLDOWN   die Firmware hat eingegriffen (OVERHEAT_MODE, oder sie hat V/f
-//              in NVS um ~100 reduziert): NICHT gegenregeln, reduzierte Werte
-//              als Baseline uebernehmen, warten bis kuehl -> BOOTSTRAP
-//
-//  Harte Sicherheits-Caps (V-Betrieb 1100..1300 mV, HW-Floor 1000, Never-Exceed 1350; f 400..925 MHz;
-//  P 30 W; VR 88 C) liegen unter den HW-Backstops (TPS546 1000..2000 mV /
-//  OT 105 C, OC 30 A, family 40 W). Bei Overheat/Fault/Pause/kein-Pool wird
-//  nicht geregelt. Dieser Task ist der einzige Schreiber von asicfrequency/
-//  asicvoltage im Normalbetrieb (Single-Writer, kein UART-Race).
+//  Harte Sicherheits-Caps: V 1000..1300 mV (Never-Exceed 1350), f 400..925 MHz,
+//  P 30 W, VR 88 C -- alle unter den HW-Backstops (TPS546 1.0-2.0V/OT105/OC30A).
 // ============================================================================
+#include <stdlib.h>
 #include <string.h>
 #include <math.h>
 #include "esp_log.h"
@@ -57,63 +49,119 @@
 
 static const char * TAG = "autotuner";
 
-// --- Takt ---
-#define POLL_MS         20000    // 20-s-Tick (PM-Task nicht aushungern)
-// --- Frequenz-Achse (schnell) ---
-#define STEP_MHZ        6.25f    // = PLL-Rampenschritt
-#define BIG_STEP_MHZ    25.0f    // Notfall-Absenkung
-#define F_MIN           400.0f
-#define F_MAX           925.0f   // Betriebs-Cap; darunter greifen Power-Cap (30W) + Fan (80%)
-// --- Spannungs-Achse (langsam, U16 mV!) ---
-#define V_HW_MIN        1000     // harter HW-Floor (TPS546 lehnt <1000 ab -> ESP_FAIL)
-#define V_MIN           1100     // Betriebs-Floor: +100 ueber HW-Floor, damit die
-                                 // Firmware-Overheat-Reduktion (-100) nie unter 1000 faellt
-#define V_MAX           1300     // Betriebs-Cap (feld-erprobt bit1=1299)
-#define V_NEVER         1350     // Never-Exceed (Guard vor jedem Write)
-#define V_STEP          10       // mV pro Bewegung (keine SW-Slew -> klein!)
-// --- Stabilitaet / Thermik / Leistung ---
-#define ERR_MAX         2.0f     // % HW-Fehlerrate = Stabilitaetsgrenze
-#define VR_SOFT         88.0f    // << 105 Firmware-Cutoff
-#define VR_RECOVER      82.0f    // COOLDOWN-Ende: unter VR_SOFT, damit echte Reserve bleibt
-#define CHIP_EMERG      8.0f     // target + n -> Notfall
-#define CHIP_UP_MARGIN  3.0f     // (nur manueller Luefter) chip < target-3 -> Reserve fuer V-hoch
-#define P_CAP           30.0f    // W, << 36 W OC-Fault / 40 W family
-// --- Luefter-Reserve (Auto-Fan haelt den Chip auf target -> Drehzahl ist das
-//     eigentliche Headroom-Signal, nicht die gepinnte Chip-Temp) ---
-#define FAN_UP          80.0f    // darunter Kuehl-Reserve -> Takt hoch
-#define FAN_HI          88.0f    // darueber Takt zurueck (Arbeitspunkt-Band [FAN_UP,FAN_HI])
-#define FAN_VUP         70.0f    // reichlich Reserve -> Spannung/Knie hoch (Hysterese zu FAN_DOWN)
-#define FAN_DOWN        92.0f    // darueber Kuehlung gesaettigt -> Spannung runter
-// --- EMA-Tiefpass (Rohwerte sind 100ms/1s-Momentanwerte) ---
-#define EMA_A_SLOW      0.30f    // chip/vr/power
-#define EMA_A_ERR       0.40f    // err
-// --- Sequenzierung / Gates ---
-#define SETTLE_TICKS    3        // ~60 s beobachten nach V-Aenderung
-#define CLEAN_REQ       5        // saubere Ticks vor V-hoch (~100 s)
-#define V_EVAL_EVERY    3        // langsame Achse nur alle 3 Ticks bewerten
-#define REPROBE_ITERS   90       // ~30 min: kalte Fehler-Decke testweise anheben
-#define FW_REDUCE       95       // NVS um >= diesen Betrag gefallen = Firmware-Safe-Mode
-#define WARMUP_TICKS    9        // ~3 min nach Boot/Re-Init: Fehlerrate ignorieren (Transient)
+// --- Takt / Gates ---
+#define POLL_MS          15000
+#define WARMUP           9        // ~2.25 min: Fehlerrate ignorieren (Boot/Resume-Transient)
+#define UP_PROOF         3        // Ticks nachhaltiger Reserve vor einem Aufstieg (~45 s)
+#define DWELL_NEAR       5        // ~75 s Settle nahe der Wand (>> Loop-Totzeit)
+#define DWELL_FAR        1        // ~15 s im sicheren Tiefland
+#define CONFLICT_WINDOW  8        // Ticks-Fenster fuer Fremdschreiber-Zaehlung
+#define CONFLICT_MAX     3        // -> PASSIVE
+#define PASSIVE_CLEAR    120      // ~30 min konfliktfrei -> PASSIVE verlassen
 
-typedef enum { PH_BOOTSTRAP, PH_TRACK, PH_COOLDOWN } atphase_t;
+// --- Frequenz / op ---
+#define F_MIN            400.0f
+#define F_MAX            925.0f
+#define STEP             6.25f
+#define N_OP             84       // (925-400)/6.25
+static inline float f_of_op(int op){ return F_MIN + op * STEP; }
+static inline float clampf(float f){ if(f<F_MIN)f=F_MIN; if(f>F_MAX)f=F_MAX; return f; }
 
-static float clamp_f(float f, float ceil_f)
+// --- Load-Line  Vreq(f) [mV], monoton, auf 10 mV quantisiert ---
+//  Grosszuegig fuer den schwaechsten Chip (bit3: ~1245 mV fuer ~625 MHz). Starke
+//  Chips bekommen etwas Ueberspannung -- bewusst (Robustheit > letzte Effizienz;
+//  optionaler Abwaerts-V-Trim / menschlicher Per-Unit-Offset spaeter moeglich).
+#define V_LL_BASE        1150.0f  // mV bei V_LL_F0
+#define V_LL_F0          500.0f
+#define V_LL_SLOPE       0.80f    // mV/MHz
+#define V_MIN            1100
+#define V_MAX            1300
+#define V_HW_MIN         1000
+#define V_NEVER          1350
+#define V_STEP           10
+
+// --- V-Untergrenze pro Exemplar (RAM-only, jeden Boot neu ertastet) ---
+//  Manche Chips (hier bit2) liegen bei V_MIN unter ihrer Mindest-Betriebsspannung:
+//  die ASIC-Logik liefert dann verstuemmelte Register-Antworten -- die Hashrate
+//  liest z.B. 250'000 statt 816 GH/s und die daraus gebildete Fehlerrate ist Muell.
+//  Der Governor wuerde das als Dauer-"Stress" sehen und fuer immer am Boden kleben.
+//  Deshalb: Telemetrie gegen die Soll-Hashrate plausibilisieren und bei Unsinn die
+//  Load-Line exemplarspezifisch anheben, bis sie sauber liest. Nur im RAM -- ein
+//  Reboot tastet neu, es kann also nichts Falsches persistieren (Kernprinzip).
+#define V_TRIM_STEP      25       // mV je Anhebung
+#define V_TRIM_MAX       (V_MAX - V_MIN)
+#define TELE_HI          1.5f     // hr > 1.5x Soll  -> Register-Muell
+#define TELE_LO          0.4f     // hr < 0.4x Soll  -> ASIC hasht nicht sauber
+#define TELE_PROOF       3        // Ticks (~45 s) bevor angehoben wird
+#define TELE_SETTLE      5        // Ticks Totzeit nach einer Anhebung: hashrate_1m ist
+                                  // ein 60-s-Mittel, das erst leerlaufen muss (sonst
+                                  // triggert der alte Muell die naechste Anhebung)
+
+// --- Thermik / Reserve (Band MIT Vorhalt, nicht an Saettigung) ---
+#define CHIP_EMERG       8.0f     // target + n -> Notfall
+#define FAN_HEADROOM     70.0f    // % : hoch NUR wenn Luefter < 70
+#define FAN_HI           85.0f    // % : runter ab Luefter >= 85 (weit unter 99)
+#define VR_SOFT          88.0f
+#define VR_RECOVER       82.0f
+#define P_CAP            30.0f    // W
+#define ERR_MAX          2.0f     // %
+#define M_FAN            15.0f
+#define M_VR             15.0f
+#define M_CHIP           8.0f
+#define M_PW             8.0f
+
+// --- EMA ---
+#define EMA_SLOW         0.30f
+#define EMA_ERR          0.40f
+
+// --- Fremdschreiber / Firmware-Safe-Mode ---
+#define FW_DROP          95       // MHz|mV-Sturz => Firmware-Reduktion (ASIC_REDUCTION=100)
+#define RESET_F          500
+#define RESET_V          1125
+
+typedef enum { PH_BOOTSTRAP, PH_TRACK, PH_COOLDOWN, PH_PASSIVE } atphase_t;
+
+// Exemplarspezifische Anhebung der Load-Line [mV]. RAM-only: Boot => 0.
+static int g_v_trim = 0;
+
+// Vreq(f): Load-Line + Exemplar-Trim, geclamped, auf 10 mV gerundet.
+static int vreq_of_f(float f)
 {
-    if (f < F_MIN) f = F_MIN;
-    if (f > F_MAX) f = F_MAX;
-    if (f > ceil_f) f = ceil_f;
-    return f;
+    float v = V_LL_BASE + (f - V_LL_F0) * V_LL_SLOPE;
+    if (v < V_MIN) v = V_MIN;
+    v += (float) g_v_trim;
+    if (v > V_MAX) v = V_MAX;
+    return (int) lroundf(v / 10.0f) * 10;
 }
 
-// U16-mV-Write mit hart eingebackenen Grenzen. Gibt den tatsaechlich
-// geschriebenen Wert zurueck, 0 falls der Never-Exceed-Guard blockt.
-static uint16_t write_volt(uint16_t mv)
+// Harter V-Guard: blockt jede TPS546-Provokation; clamp [V_HW_MIN, V_MAX].
+static int write_volt(int mv)
 {
-    if (mv > V_NEVER) { ESP_LOGE(TAG, "V_NEVER-Guard blockt %u mV", mv); return 0; }
-    if (mv < V_HW_MIN) mv = V_HW_MIN;   // harter HW-Floor, nicht Betriebs-Floor
-    if (mv > V_MAX) mv = V_MAX;
-    nvs_config_set_u16(NVS_CONFIG_ASIC_VOLTAGE, mv);   // U16 mV -- NIEMALS set_float!
+    if (mv >= V_NEVER) { ESP_LOGE(TAG, "V_NEVER-Guard blockt %d mV", mv); return 0; }
+    if (mv < V_HW_MIN) mv = V_HW_MIN;
+    if (mv > V_MAX)    mv = V_MAX;
+    nvs_config_set_u16(NVS_CONFIG_ASIC_VOLTAGE, (uint16_t) mv);   // U16 mV -- NIEMALS float
     return mv;
+}
+
+// Setzt f UND V passend zu op (V an f geschient). hoch/gleich -> V zuerst;
+// runter -> f zuerst. V bewegt sich nur ~0-10 mV je op-Schritt (keine Spruenge).
+// Aktualisiert *last_v/*last_f (Fremdschreiber-Echo). Gibt geclampten op zurueck.
+static int apply_op(int newop, int * last_v, float * last_f)
+{
+    if (newop < 0) newop = 0;
+    if (newop > N_OP) newop = N_OP;
+    float fw = clampf(f_of_op(newop));
+    int   vw = vreq_of_f(fw);
+    int   v_now = nvs_config_get_u16(NVS_CONFIG_ASIC_VOLTAGE);
+    if (vw >= v_now) {                                   // hoch/gleich: V zuerst
+        int w = write_volt(vw); if (w) *last_v = w;
+        nvs_config_set_float(NVS_CONFIG_ASIC_FREQUENCY, fw); *last_f = fw;
+    } else {                                             // runter: f zuerst
+        nvs_config_set_float(NVS_CONFIG_ASIC_FREQUENCY, fw); *last_f = fw;
+        int w = write_volt(vw); if (w) *last_v = w;
+    }
+    return newop;
 }
 
 void AUTOTUNER_task(void * pvParameters)
@@ -121,237 +169,181 @@ void AUTOTUNER_task(void * pvParameters)
     GlobalState * GLOBAL_STATE = (GlobalState *) pvParameters;
     SystemModule * sys = &GLOBAL_STATE->SYSTEM_MODULE;
     PowerManagementModule * pm = &GLOBAL_STATE->POWER_MANAGEMENT_MODULE;
-    ESP_LOGI(TAG, "Starting (V/f-Kaskade, F_MAX=%.0f V=%d..%d)", F_MAX, V_MIN, V_MAX);
+    ESP_LOGI(TAG, "Starting (Load-Line Single-Knob, f %.0f..%.0f, V %d..%d)", F_MIN, F_MAX, V_MIN, V_MAX);
 
     atphase_t phase = PH_BOOTSTRAP;
-    float ceil_f = F_MAX;
-    float ema_chip = 0, ema_vr = 0, ema_power = 0, ema_err = 0, ema_fan = 0;
-    bool seeded = false;
-    uint16_t last_v = 0;
-    float last_f = 0;
-    int clean = 0, settle = 0, reprobe = 0, veval = 0, warmup = WARMUP_TICKS;
+    int   op = 0;
+    float ema_err = 0, ema_fan = 0, ema_chip = 0, ema_vr = 0, ema_power = 0;
+    bool  seeded = false;
+    int   dwell = 0, up_streak = 0, warmup = WARMUP;
+    int   insane = 0;                                // Ticks mit unplausibler Telemetrie
+    int   last_v = 0; float last_f = 0;
+    int   conflict_ctr = 0; uint32_t conflict_age = 0, tick = 0;
 
     TickType_t wake = xTaskGetTickCount();
     for (;;) {
         vTaskDelayUntil(&wake, pdMS_TO_TICKS(POLL_MS));
-
+        tick++;
         if (!nvs_config_get_bool(NVS_CONFIG_AUTOTUNE_ENABLE)) { seeded = false; continue; }
 
-        // --- G1: Telemetrie + Sensor-Sanity, alles EMA-tiefpassgefiltert ---
+        // --- Telemetrie + EMAs (RAM, reset bei Reboot) ---
         float chip_raw = pm->chip_temp2_avg > pm->chip_temp_avg ? pm->chip_temp2_avg : pm->chip_temp_avg;
-        if (chip_raw <= 0.0f) continue;              // Sensor/ASIC noch nicht bereit
+        if (chip_raw <= 0.0f) continue;                  // ASIC/Sensor nicht bereit
+        float vr_raw = pm->vr_temp, pw_raw = pm->power, err_raw = sys->error_percentage, fan_raw = pm->fan_perc;
         if (!seeded) {
-            ema_chip = chip_raw; ema_vr = pm->vr_temp;
-            ema_power = pm->power; ema_err = sys->error_percentage; ema_fan = pm->fan_perc;
-            seeded = true;
+            ema_chip=chip_raw; ema_vr=vr_raw; ema_power=pw_raw; ema_err=err_raw; ema_fan=fan_raw; seeded=true;
         } else {
-            ema_chip  += EMA_A_SLOW * (chip_raw            - ema_chip);
-            ema_vr    += EMA_A_SLOW * (pm->vr_temp         - ema_vr);
-            ema_power += EMA_A_SLOW * (pm->power           - ema_power);
-            ema_fan   += EMA_A_SLOW * (pm->fan_perc        - ema_fan);
-            ema_err   += EMA_A_ERR  * (sys->error_percentage - ema_err);
+            ema_chip += EMA_SLOW*(chip_raw-ema_chip); ema_vr += EMA_SLOW*(vr_raw-ema_vr);
+            ema_power += EMA_SLOW*(pw_raw-ema_power);  ema_fan += EMA_SLOW*(fan_raw-ema_fan);
+            ema_err  += EMA_ERR *(err_raw-ema_err);
         }
-        bool fan_auto  = nvs_config_get_bool(NVS_CONFIG_AUTO_FAN_SPEED);
+        bool  fan_auto = nvs_config_get_bool(NVS_CONFIG_AUTO_FAN_SPEED);
         float target   = (float) nvs_config_get_u16(NVS_CONFIG_TEMP_TARGET);
-        uint16_t v_nvs = nvs_config_get_u16(NVS_CONFIG_ASIC_VOLTAGE);
+        int   v_nvs    = nvs_config_get_u16(NVS_CONFIG_ASIC_VOLTAGE);
         float f_nvs    = nvs_config_get_float(NVS_CONFIG_ASIC_FREQUENCY);
-        float vcore    = pm->core_voltage;           // gemessene Ist-Vcore (mV)
-        float f_act    = pm->actual_frequency;       // real gerampte Frequenz
-        bool overheat  = nvs_config_get_bool(NVS_CONFIG_OVERHEAT_MODE);
+        float vcore    = pm->core_voltage;
+        float f_act    = pm->actual_frequency;
+        bool  overheat = nvs_config_get_bool(NVS_CONFIG_OVERHEAT_MODE);
+        int   manual_f = nvs_config_get_u16(NVS_CONFIG_MANUAL_FAN_SPEED);
+        bool  fan_reserve = fan_auto && ema_fan > 0.0f;
 
-        // --- G2: Firmware-Safe-Mode / externe Reduktion erkennen ---
-        if (overheat ||
-            (last_v > 0 && v_nvs + FW_REDUCE <= last_v) ||
-            (last_f > 0 && f_nvs + FW_REDUCE <= last_f)) {
+        // --- Fremdschreiber / Firmware-Safe-Mode ---
+        bool drop    = (last_v>0 && v_nvs + FW_DROP <= last_v) || (last_f>0 && f_nvs + FW_DROP <= last_f);
+        bool ownF    = (last_f>0 && fabsf(f_nvs - last_f) <= STEP + 0.1f);
+        bool ownV    = (last_v>0 && abs(v_nvs - last_v) <= V_STEP);
+        bool foreign = (last_f>0 && !ownF) || (last_v>0 && !ownV);
+        bool reset   = (fabsf(f_nvs - RESET_F) < 1.0f && v_nvs == RESET_V && !ownF);
+
+        if (overheat || drop) {
             phase = PH_COOLDOWN;
+        } else if ((foreign || reset) && phase != PH_PASSIVE) {
+            if (tick - conflict_age <= CONFLICT_WINDOW) {
+                if (++conflict_ctr >= CONFLICT_MAX) phase = PH_PASSIVE;
+                else phase = PH_COOLDOWN;
+            } else { conflict_ctr = 1; conflict_age = tick; phase = PH_COOLDOWN; }
         }
-        // Readback: abgelehnter (out-of-range) V-Write -> NVS ist die Wahrheit,
-        // nie auf eine nie-angelegte Spannung aufbauen.
-        if (vcore > 0.0f && fabsf(vcore - (float) v_nvs) > 60.0f) {
-            last_v = v_nvs;
-        }
+        if (vcore > 0.0f && fabsf(vcore - (float)v_nvs) > 60.0f) last_v = v_nvs;  // abgelehnter Write
 
         switch (phase) {
+        case PH_PASSIVE:
+            ESP_LOGW(TAG, "KONFLIKT/Fremdschreiber -- PASSIV (nur EINEN Tuner betreiben!)");
+            if (tick - conflict_age > PASSIVE_CLEAR) { phase = PH_BOOTSTRAP; conflict_ctr = 0; }
+            continue;                                    // nie regeln
         case PH_COOLDOWN:
-            last_v = v_nvs; last_f = f_nvs;          // reduzierte Werte adoptieren
-            if (ceil_f > f_nvs) {                     // Decke auf reduzierte f absenken
-                ceil_f = fmaxf(F_MIN, f_nvs);
-                nvs_config_set_float(NVS_CONFIG_AUTOTUNE_CEIL_FREQ, ceil_f);
-                nvs_config_set_u16(NVS_CONFIG_AUTOTUNE_CEIL_VMV, v_nvs);
-            }
-            if (!overheat && ema_vr < VR_RECOVER && ema_chip < target) phase = PH_BOOTSTRAP;
-            continue;                                 // NIE regeln in COOLDOWN
-
-        case PH_BOOTSTRAP: {
-            float cf = nvs_config_get_float(NVS_CONFIG_AUTOTUNE_CEIL_FREQ);
-            if (cf < F_MIN || cf > F_MAX) cf = F_MAX;
-            if (nvs_config_get_u16(NVS_CONFIG_AUTOTUNE_CEIL_VMV) != v_nvs) cf = F_MAX; // stale
-            ceil_f = cf;
-            last_v = v_nvs; last_f = f_nvs;
-            clean = 0; settle = 0; reprobe = 0; veval = 0; warmup = WARMUP_TICKS;
+            last_v = v_nvs; last_f = f_nvs;              // reduzierte Werte nur beobachten
+            if (!overheat && ema_vr < VR_RECOVER && ema_chip < target && ema_err < ERR_MAX) phase = PH_BOOTSTRAP;
+            continue;                                    // nie regeln; keine Decke existiert
+        case PH_BOOTSTRAP:
+            if (!fan_auto && manual_f >= 100) nvs_config_set_bool(NVS_CONFIG_AUTO_FAN_SPEED, true); // Overheat-Nebenwirkung heilen
+            op = apply_op(0, &last_v, &last_f);          // sicherer Boden
+            ema_chip=chip_raw; ema_vr=vr_raw; ema_power=pw_raw; ema_err=err_raw; ema_fan=fan_raw;
+            up_streak=0; dwell=DWELL_NEAR; warmup=WARMUP;
+            // Kommen wir aus hoher Frequenz, hinkt das 60-s-Hashratemittel nach: die
+            // Soll-Hashrate faellt sofort auf F_MIN, die gemessene erst in ~1 min.
+            // Ohne Totzeit sieht das wie "unplausibel" aus -> unnoetiger Trim-Schritt.
+            insane = -TELE_SETTLE;
             phase = PH_TRACK;
-            continue;                                 // schreibt selbst nichts
-        }
-        case PH_TRACK:
-            break;
+            continue;
+        case PH_TRACK: break;
         }
 
-        // ============================= TRACK =============================
-        if (sys->mining_paused || sys->pools_unavailable || sys->hardware_fault) continue;
+        // ===================== TRACK =====================
+        if (sys->mining_paused || sys->pools_unavailable || sys->hardware_fault) { warmup = WARMUP; continue; }
 
-        bool ramp_settled = fabsf(f_act - f_nvs) < 3.0f;
-
-        // --- Kuehl-Reserve: im Auto-Fan-Modus haelt der Luefter-PID den Chip auf
-        //     target, daher ist die Luefterdrehzahl das Reserve-Signal (nicht die
-        //     gepinnte Chip-Temp). Bei manuellem Luefter ist die Chip-Temp wieder frei. ---
-        bool fan_ok    = fan_auto && ema_fan > 0.0f;   // Auto-Fan mit gueltiger Drehzahl
-        // Kopplung an die Luefterdrehzahl (kein Chip-Guard noetig: die else-if-Kette
-        // erreicht cool_room erst NACH thermisch-runter (chip>target+1) -> chip ist
-        // hier schon <=target+1; unter Auto-Fan haelt der PID den Chip ohnehin am Ziel).
-        bool cool_room  = fan_ok ? (ema_fan < FAN_UP)
-                                 : (ema_chip < target - 1.0f);            // Reserve fuer Takt hoch
-        bool cool_ample = fan_ok ? (ema_fan < FAN_VUP)
-                                 : (ema_chip < target - CHIP_UP_MARGIN);  // Reserve fuer Spannung hoch
-        bool cool_sat   = fan_ok ? (ema_fan >= FAN_DOWN)
-                                 : (ema_chip > target - 0.5f);            // Kuehlung gesaettigt
-
-        // --- E: Notfall-Backstop (Vorrang; nur Frequenz, Decke UNANGETASTET) ---
-        // Thermik/VR/Leistung sind keine Fehler -> Decke nicht senken, sonst
-        // deckelt ein Hitze-Spike den Takt dauerhaft. Auf MOMENTANWERTEN pruefen
-        // (max aus roh und EMA) -- ein Sicherheits-Backstop darf nicht EMA-verzoegert
-        // sein, sonst trippt er einen VR-/Temp-Spike erst Ticks spaeter.
-        float chip_now = fmaxf(chip_raw, ema_chip);
-        float vr_now   = fmaxf(pm->vr_temp, ema_vr);
-        float pw_now   = fmaxf(pm->power, ema_power);
+        // (E) NOTFALL-BACKSTOP: Momentanwerte max(roh,ema), IMMER (auch Warmup). op stark runter (V+f).
+        float chip_now = fmaxf(chip_raw, ema_chip), vr_now = fmaxf(vr_raw, ema_vr), pw_now = fmaxf(pw_raw, ema_power);
         if (chip_now > target + CHIP_EMERG || vr_now > VR_SOFT || pw_now > P_CAP) {
-            float nf = clamp_f(f_nvs - BIG_STEP_MHZ, ceil_f);
-            nvs_config_set_float(NVS_CONFIG_ASIC_FREQUENCY, nf); last_f = nf;
-            ESP_LOGW(TAG, "NOTFALL %.2f->%.2f MHz chip=%.1f/%.0f vr=%.0f P=%.1fW",
-                     f_nvs, nf, chip_now, target, vr_now, pw_now);
-            clean = 0; settle = SETTLE_TICKS;
+            ESP_LOGW(TAG, "NOTFALL op %d->%d chip=%.1f/%.0f vr=%.0f P=%.1fW", op, (op>4?op-4:0), chip_now, target, vr_now, pw_now);
+            op = apply_op(op - 4, &last_v, &last_f); up_streak=0; dwell=DWELL_NEAR;
             continue;
         }
-
-        // --- Warmup: nach Boot/Re-Init ist die FEHLERRATE unzuverlaessig (ASIC + Metrik
-        //     schwingen ein, gemessen bis >80% Transient -> bit2 lernte dadurch die Decke
-        //     kaputt). Erste WARMUP_TICKS nur beobachten: nicht regeln, keine Decke lernen;
-        //     EMAs hart auf Momentanwerte, damit der Transient nicht nachhallt. Der
-        //     Notfall-Backstop (oben, Temp/Leistung) bleibt aktiv -- der ist beim Boot verlaesslich. ---
-        if (warmup > 0) {
-            warmup--;
-            ema_chip = chip_raw; ema_vr = pm->vr_temp; ema_power = pm->power;
-            ema_err = sys->error_percentage; ema_fan = pm->fan_perc;
-            continue;
+        // (T) TELEMETRIE-PLAUSIBILITAET / V-Untergrenze ertasten.
+        //  Liegt die gemessene Hashrate voellig neben der Soll-Hashrate, sind die
+        //  ASIC-Register (und damit die Fehlerrate) nicht vertrauenswuerdig. Ursache
+        //  in der Praxis: V unter der Mindest-Betriebsspannung dieses Exemplars.
+        //  -> Load-Line anheben (RAM-only) und frisch bewerten. Laeuft auch im Warmup.
+        float hr_meas = sys->hashrate_1m > 0.0f ? sys->hashrate_1m : sys->current_hashrate;
+        float hr_exp  = pm->expected_hashrate;
+        bool  tele_sane = true;
+        if (hr_exp > 0.0f && hr_meas > 0.0f) {
+            float ratio = hr_meas / hr_exp;
+            tele_sane = (ratio < TELE_HI && ratio > TELE_LO);
         }
-
-        // --- SETTLE-Sperre nach V-Aenderung (kompensiert fehlende SW-Slew) ---
-        if (settle > 0) { settle--; continue; }
-
-        // --- Floor-Recovery: hat die Firmware V unter den Betriebs-Floor gedrueckt
-        //     (Overheat-Reduktion -100), in 10-mV-Schritten zurueck in den Bereich
-        //     tasten. write_volt clampt nur bis V_HW_MIN -> kein Sprung. ---
-        if (v_nvs < V_MIN) {
-            uint16_t nv = write_volt(v_nvs + V_STEP);
-            if (nv) {
-                last_v = nv; settle = SETTLE_TICKS;
-                ESP_LOGI(TAG, "V %u->%u mV [Floor-Recovery] chip=%.1f/%.0f", v_nvs, nv, ema_chip, target);
-            }
-            continue;
-        }
-
-        // --- SCHNELLE ACHSE (Frequenz): jeden Tick, genau EIN Schritt ---
-        float nf = f_nvs;
-        bool changed = false;
-        const char * why = NULL;
-        if (ema_err > ERR_MAX) {                       // V-limitiert -> Decke LERNEN (runter)
-            nf = f_nvs - STEP_MHZ; clean = 0; reprobe = 0; why = "Fehlerrate";
-            if (nf < ceil_f) {
-                ceil_f = fmaxf(F_MIN, nf);
-                nvs_config_set_float(NVS_CONFIG_AUTOTUNE_CEIL_FREQ, ceil_f);
-                nvs_config_set_u16(NVS_CONFIG_AUTOTUNE_CEIL_VMV, v_nvs);
-            }
-            changed = true;
-        } else if (ema_chip > target + 1.0f) {         // thermisch runter (Decke intakt)
-            nf = f_nvs - STEP_MHZ; clean = 0; reprobe = 0; why = "thermisch"; changed = true;
-        } else if (fan_ok && ema_fan >= FAN_HI) {       // Luefter hoch -> Takt zurueck VOR Saettigung
-            nf = f_nvs - STEP_MHZ; clean = 0; reprobe = 0; why = "Luefter"; changed = true;
-        } else if (cool_room && f_nvs < ceil_f - 0.01f && ema_err < ERR_MAX * 0.5f) {
-            // grobe Schritte weit unter der Decke (schnell hoch), Feinschritt nahe der Decke
-            float up = (ceil_f - f_nvs > 50.0f) ? BIG_STEP_MHZ : STEP_MHZ;
-            nf = f_nvs + up; clean++; why = "Spielraum"; changed = true;   // Kuehl-Reserve
-        } else if (ema_err < ERR_MAX) {                 // stabil unter der harten Fehlerwand
-            clean++;                                    // zaehlt Richtung V-hoch AUCH nahe der Wand,
-                                                        // sonst bleibt die V-Achse an der Fehlerkante
-                                                        // blockiert und die Kuehl-Reserve ungenutzt.
-            // Reprobe (Decke testweise oeffnen) nur bei SEHR sauberem Betrieb und an der
-            // Decke -- nicht an der Fehlerkante, sonst wird f in die Wand geschoben.
-            if (f_nvs >= ceil_f - 0.01f && ceil_f < F_MAX && ema_err < ERR_MAX * 0.5f) {
-                if (++reprobe >= REPROBE_ITERS) {
-                    ceil_f = fminf(F_MAX, ceil_f + STEP_MHZ);
-                    nvs_config_set_float(NVS_CONFIG_AUTOTUNE_CEIL_FREQ, ceil_f);
-                    nvs_config_set_u16(NVS_CONFIG_AUTOTUNE_CEIL_VMV, v_nvs);
-                    nf = f_nvs + STEP_MHZ; why = "Decke-Reprobe"; changed = true; reprobe = 0;
+        if (!tele_sane) {
+            if (++insane >= TELE_PROOF) {
+                if (g_v_trim + V_TRIM_STEP <= V_TRIM_MAX) {
+                    g_v_trim += V_TRIM_STEP;
+                    ESP_LOGW(TAG, "Telemetrie unplausibel (hr=%.0f soll=%.0f) -- Load-Line +%d mV (Trim=%d) f=%.1f",
+                             hr_meas, hr_exp, V_TRIM_STEP, g_v_trim, f_nvs);
+                    op = apply_op(op, &last_v, &last_f);   // V neu schreiben, f unveraendert
+                    warmup = WARMUP; up_streak = 0; dwell = DWELL_NEAR;
+                    insane = -TELE_SETTLE;                 // Totzeit: 60-s-Mittel leerlaufen lassen
+                } else {
+                    ESP_LOGE(TAG, "Telemetrie unplausibel bei V_MAX (hr=%.0f soll=%.0f) -- HALTE, kein Aufstieg",
+                             hr_meas, hr_exp);
+                    insane = 0;
                 }
-            } else {
-                reprobe = 0;                            // nicht an der Decke -> Reprobe ruht
             }
-        }
-        nf = clamp_f(nf, ceil_f);
-        if (changed && fabsf(nf - f_nvs) > 0.01f) {
-            nvs_config_set_float(NVS_CONFIG_ASIC_FREQUENCY, nf); last_f = nf;
-            ESP_LOGI(TAG, "f %.2f->%.2f MHz [%s] chip=%.1f/%.0f fan=%.0f%% err=%.2f%% P=%.1fW V=%u ceil=%.1f",
-                     f_nvs, nf, why, ema_chip, target, ema_fan, ema_err, ema_power, v_nvs, ceil_f);
-            continue;                                   // EIN-ACHSEN-REGEL: Tick fertig
+        } else if (insane) {
+            insane = 0;
         }
 
-        // --- LANGSAME ACHSE (Spannung): nur alle V_EVAL_EVERY Ticks ---
-        if (++veval < V_EVAL_EVERY) continue;
-        veval = 0;
-        if (!ramp_settled) continue;                    // nie V aendern waehrend f-Rampe
+        if (warmup > 0) { warmup--; ema_chip=chip_raw; ema_vr=vr_raw; ema_power=pw_raw; ema_err=err_raw; ema_fan=fan_raw; continue; }
+        if (dwell > 0)  { dwell--; continue; }
+        if (fabsf(f_act - f_nvs) >= 3.0f) continue;      // nie waehrend f-Rampe
 
-        // (a) V HOCH: f klebt an der Decke, Decke < F_MAX, Thermik+Leistung frei,
-        //     mehrere saubere Ticks -> Knie anheben (loest die Schwach-Chip-Falle).
-        if (f_nvs >= ceil_f - 0.01f && ceil_f < F_MAX &&
-            cool_ample && ema_power < P_CAP - 3.0f &&
-            clean >= CLEAN_REQ && v_nvs < V_MAX) {
-            uint16_t nv = write_volt(v_nvs + V_STEP);   // V ZUERST beim Anheben
-            if (nv) {
-                last_v = nv;
-                ceil_f = F_MAX;   // Decke VOLL oeffnen: bei mehr Spannung klettert der Takt
-                                  // frei zur neuen (hoeheren) Fehlerwand, statt +6.25 zu kriechen
-                nvs_config_set_float(NVS_CONFIG_AUTOTUNE_CEIL_FREQ, ceil_f);
-                nvs_config_set_u16(NVS_CONFIG_AUTOTUNE_CEIL_VMV, nv);
-                ESP_LOGI(TAG, "V %u->%u mV [Knie hoch] chip=%.1f/%.0f fan=%.0f%% P=%.1fW ceil->%.1f",
-                         v_nvs, nv, ema_chip, target, ema_fan, ema_power, ceil_f);
-                settle = SETTLE_TICKS; clean = 0;
+        bool no_headroom_forced = (!fan_reserve && manual_f >= 100);   // kalter Chip taeuscht Headroom
+        bool reserve = !no_headroom_forced
+            && (fan_reserve ? ema_fan < FAN_HEADROOM : ema_chip < target - 3.0f)
+            && ema_power < P_CAP - M_PW && ema_vr < VR_SOFT - 6.0f;
+        // Fehlerrate nur bewerten, wenn die Register plausibel lesen (sonst Muell-
+        // Stress => Dauer-Kleben am Boden). Thermik/VR stammen aus anderen Sensoren
+        // und bleiben immer gueltig.
+        bool stress  = (tele_sane && ema_err > ERR_MAX)
+            || (fan_reserve ? ema_fan >= FAN_HI : ema_chip > target + 1.0f)
+            || (ema_vr > VR_SOFT - 3.0f);
+
+        if (stress) {
+            // Am Boden (op=0) ist "runter" kein Hebel mehr -- op-1 clamped auf 0 und der
+            // Regler klebt fuer immer. Kommt der Stress dort ALLEIN von der Fehlerrate
+            // (Thermik/VR unauffaellig), ist die Spannung dieses Exemplars zu niedrig:
+            // Load-Line anheben statt sinnlos runterzuregeln. bit2 braucht ~150 mV mehr
+            // als bit1/bit3, um bei 400 MHz sauber zu rechnen.
+            bool thermal = (fan_reserve ? ema_fan >= FAN_HI : ema_chip > target + 1.0f)
+                        || (ema_vr > VR_SOFT - 3.0f);
+            if (op == 0 && !thermal && tele_sane && ema_err > ERR_MAX) {
+                if (g_v_trim + V_TRIM_STEP <= V_TRIM_MAX) {
+                    g_v_trim += V_TRIM_STEP;
+                    ESP_LOGW(TAG, "Fehler am Boden (err=%.2f%%) -- Load-Line +%d mV (Trim=%d) f=%.1f",
+                             ema_err, V_TRIM_STEP, g_v_trim, f_nvs);
+                    op = apply_op(op, &last_v, &last_f);   // nur V hoch, f bleibt am Boden
+                    warmup = WARMUP; up_streak = 0; dwell = DWELL_NEAR;
+                } else {
+                    ESP_LOGE(TAG, "Fehler am Boden bei V_MAX (err=%.2f%%) -- Exemplar defekt?", ema_err);
+                }
+                continue;
+            }
+            ESP_LOGI(TAG, "op %d->%d [Stress] f=%.1f V=%d chip=%.1f/%.0f fan=%.0f%% vr=%.0f err=%.2f%% P=%.1fW",
+                     op, (op>0?op-1:0), f_nvs, v_nvs, ema_chip, target, ema_fan, ema_vr, ema_err, ema_power);
+            op = apply_op(op - 1, &last_v, &last_f); up_streak=0; dwell=DWELL_NEAR;
+            continue;
+        }
+        if (reserve && op < N_OP && tele_sane) {          // nie blind (ohne Fehler-Feedback) hoch
+            if (++up_streak >= UP_PROOF) {
+                // Grobschritt bei GROSSEM Abstand zu allen Grenzen. Im Auto-Fan haelt
+                // der PID den Chip am Ziel -> Chip-Temp taugt hier nicht; die
+                // Kuehl-Reserve (Luefter deutlich unter FAN_HEADROOM) ist das Signal.
+                bool big = ema_vr < VR_SOFT - M_VR && ema_power < P_CAP - M_PW && ema_err < ERR_MAX * 0.25f
+                    && (fan_reserve ? ema_fan < FAN_HEADROOM - M_FAN : ema_chip < target - M_CHIP);
+                int step = big ? 4 : 1;
+                ESP_LOGI(TAG, "op %d->%d [Reserve%s] f=%.1f->%.1f V=%d fan=%.0f%% chip=%.1f/%.0f P=%.1fW",
+                         op, op+step, big?" grob":"", f_nvs, f_of_op(op+step), v_nvs, ema_fan, ema_chip, target, ema_power);
+                op = apply_op(op + step, &last_v, &last_f); up_streak=0; dwell = big ? DWELL_FAR : DWELL_NEAR;
             }
             continue;
         }
-
-        // (b) V RUNTER: f liegt deutlich unter der Decke, thermisch/leistungs-
-        //     gedeckelt -> Spannung ist nicht bindend -> Hitze sparen. f ist
-        //     bereits niedrig, damit ist die f-vor-V-Sequenz erfuellt.
-        if (f_nvs < ceil_f - 2.0f * STEP_MHZ && ema_err < ERR_MAX * 0.5f &&
-            (cool_sat || ema_power > P_CAP - 2.0f) &&
-            v_nvs >= V_MIN + V_STEP) {   // Abwaertsschritt landet nie unter V_MIN
-                                         // -> kein Ping-Pong mit der Floor-Recovery
-            uint16_t nv = write_volt(v_nvs - V_STEP);
-            if (nv) {
-                last_v = nv;
-                // Decke ist an die Spannung gekoppelt: bei niedrigerer V sinkt die
-                // fehler-stabile Grenze -> Decke mit-absenken (symmetrisch zu V-hoch),
-                // sonst optimistische Decke -> Fehlerburst beim Abkuehlen, ueberlebt Reboot.
-                ceil_f = fmaxf(F_MIN, ceil_f - STEP_MHZ);
-                nvs_config_set_float(NVS_CONFIG_AUTOTUNE_CEIL_FREQ, ceil_f);
-                nvs_config_set_u16(NVS_CONFIG_AUTOTUNE_CEIL_VMV, nv);
-                ESP_LOGI(TAG, "V %u->%u mV [Hitze sparen] chip=%.1f/%.0f fan=%.0f%% f=%.1f ceil->%.1f",
-                         v_nvs, nv, ema_chip, target, ema_fan, f_nvs, ceil_f);
-                settle = SETTLE_TICKS;
-            }
-            continue;
-        }
-
-        ESP_LOGD(TAG, "halte f=%.1f V=%u (chip=%.1f/%.0f err=%.2f%% P=%.1fW ceil=%.1f clean=%d)",
-                 f_nvs, v_nvs, ema_chip, target, ema_err, ema_power, ceil_f, clean);
+        up_streak = 0;                                   // in-band -> HALTEN
+        ESP_LOGD(TAG, "halte op=%d f=%.1f V=%d (chip=%.1f/%.0f fan=%.0f%% err=%.2f%% P=%.1fW)",
+                 op, f_nvs, v_nvs, ema_chip, target, ema_fan, ema_err, ema_power);
     }
 }
